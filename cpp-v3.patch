@@ -1,0 +1,213 @@
+diff --git a/repos/RanaRun/webui/api/process_api.py b/repos/RanaRun/webui/api/process_api.py
+index 895b9b8..ab73121 100644
+--- a/repos/RanaRun/webui/api/process_api.py
++++ b/repos/RanaRun/webui/api/process_api.py
+@@ -253,7 +253,9 @@ def get_event_tickets():
+         session = env_to_request_session(env)
+         ticket_data = get_ticket_type_list(session, event_id, 0.5)
+ 
+-        if not ticket_data:
++        if isinstance(ticket_data, dict) and ticket_data.get('_rate_limited'):
++            return jsonify(success=False, error='当前限流，已停止刷新'), 429
++        if not ticket_data or ticket_data.get('isSuccess') is False:
+             return jsonify({"success": False, "error": "获取票种信息失败"}), 500
+ 
+         # 解析票种列表
+@@ -271,7 +273,7 @@ def get_event_tickets():
+                 "name": ticket.get("ticketName") or ticket.get("name", ""),
+                 "square": ticket.get("square", ""),
+                 "price": ticket.get("ticketPrice") or ticket.get("price", 0),
+-                "remainder": ticket.get("remainderNum", 0),
++                "remainder": ticket.get("remainderNum"),
+                 "purchase_limit": ticket.get("purchaseNum", 0),
+                 "is_real_name": ticket.get("realnameAuth") or ticket.get("isRealName", False),
+                 "sell_start_time": ticket.get("sellStartTime", 0),
+diff --git a/repos/RanaRun/webui/app.py b/repos/RanaRun/webui/app.py
+index b34571c..251a239 100644
+--- a/repos/RanaRun/webui/app.py
++++ b/repos/RanaRun/webui/app.py
+@@ -6,7 +6,7 @@ import sys
+ import json
+ import logging
+ from flask import Flask, render_template, jsonify, request
+-from flask_cors import CORS
++
+ 
+ # 添加项目根目录到路径
+ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+@@ -33,8 +33,30 @@ def create_app():
+         static_folder='static'
+     )
+ 
+-    # 启用CORS
+-    CORS(app)
++    # Local desktop bridge. No cross-origin access to login or task actions.
++    @app.before_request
++    def local_requests():
++        if request.host not in ('127.0.0.1:5000', 'localhost:5000'):
++            return jsonify(success=False), 403
++        origin = request.headers.get('Origin')
++        if origin and origin != 'http://' + request.host:
++            return jsonify(success=False), 403
++        if request.headers.get('Sec-Fetch-Site') == 'cross-site' and request.path != '/':
++            return jsonify(success=False), 403
++        if request.method != 'GET' and (not request.is_json or not origin):
++            return jsonify(success=False), 403
++
++    @app.after_request
++    def no_cache(response):
++        response.headers['Cache-Control'] = 'no-store'
++        response.headers['X-Frame-Options'] = 'DENY'
++        response.headers['Referrer-Policy'] = 'no-referrer'
++        return response
++
++    @app.get('/api/cp33/summary')
++    def summary():
++        active = [p for p in process_manager.get_all_processes() if p.status == 'running']
++        return jsonify(bridge='cp33-v3', running=len(active))
+ 
+     # 注册蓝图
+     app.register_blueprint(env_bp, url_prefix='/api/env')
+diff --git a/repos/RanaRun/webui/templates/index.html b/repos/RanaRun/webui/templates/index.html
+index 943d2a1..9fea898 100644
+--- a/repos/RanaRun/webui/templates/index.html
++++ b/repos/RanaRun/webui/templates/index.html
+@@ -682,14 +682,46 @@
+         // 初始化
+         document.addEventListener('DOMContentLoaded', function() {
+             initTabs();
+-            loadEnvList();
++            loadEnvList().then(async () => {
++                if (location.hash === '#process') {
++                    document.querySelector('.nav-tab[data-section="process"]').click();
++                    return;
++                }
++                const p = new URLSearchParams(location.hash.slice(1));
++                if (p.get('cp33') !== '7454') return;
++                history.replaceState(null,'',location.pathname);
++                const file = p.get('profile');
++                const ticket = p.get('ticket');
++                const count = p.get('count');
++                if (!envList.some(e => e.file === file && e.has_login) ||
++                    !/^[0-9]{1,12}$/.test(ticket) || !/^[1-4]$/.test(count)) return;
++                document.querySelector('.nav-tab[data-section="snipe"]').click();
++                document.getElementById('presale-env-select').value = file;
++                document.getElementById('presale-event-id').value = '7454';
++                document.getElementById('presale-count').value = count;
++                await loadSnipeTickets('presale');
++                const rows = [...document.querySelectorAll('#presale-ticket-list .ticket-item')];
++                const hits = rows.filter(e => e.dataset.ticketId === ticket && e.dataset.env === file &&
++                    e.dataset.event === '7454' && e.dataset.price === p.get('price') &&
++                    e.dataset.start === p.get('start'));
++                if (hits.length === 1) hits[0].click();
++                else alert('票档、价格或时间与桌面快照不一致，请重新核对。');
++            });
++            for (const id of ['presale-event-id','presale-env-select']) {
++                document.getElementById(id).addEventListener('input', () => {
++                    document.getElementById('presale-ticket-id').value = '';
++                    document.getElementById('presale-ticket-list').replaceChildren();
++                    document.getElementById('presale-purchaser-ids').value = '';
++                    document.getElementById('presale-purchaser-list').replaceChildren();
++                });
++            }
+             loadProcessList();
+             loadCities();
+             loadYHChatConfig();
+             loadProxyConfig();
+ 
+             // 爆发模式切换
+-            document.getElementById('presale-burst-mode').addEventListener('change', function() {
++            document.getElementById('presale-burst-mode')?.addEventListener('change', function() {
+                 document.getElementById('presale-delay-group').style.display = this.checked ? 'block' : 'none';
+             });
+ 
+@@ -1298,6 +1330,8 @@
+         async function loadSnipeTickets(mode) {
+             const envFile = document.getElementById(`${mode}-env-select`).value;
+             const eventId = document.getElementById(`${mode}-event-id`).value.trim();
++            document.getElementById(`${mode}-ticket-id`).value = '';
++            if (!/^\d{1,10}$/.test(eventId)) { alert('请填写数字活动 ID'); return; }
+             if (!envFile) { alert('请先选择环境'); return; }
+             if (!eventId) { alert('请输入活动ID'); return; }
+             const container = document.getElementById(`${mode}-ticket-list`);
+@@ -1306,13 +1340,23 @@
+             if (result.success) {
+                 const tickets = result.data.tickets;
+                 if (!tickets || tickets.length === 0) { container.innerHTML = '<p>该活动暂无票种</p>'; return; }
+-                let html = '';
++                if (document.getElementById(mode+'-env-select').value !== envFile ||
++                    document.getElementById(mode+'-event-id').value.trim() !== eventId) return;
++                container.replaceChildren();
+                 tickets.forEach(t => {
+-                    const price = (t.price / 100).toFixed(2);
+-                    html += `<div class="ticket-item" onclick="selectSnipeTicket('${mode}', ${t.id}, '${t.name}')" data-ticket-id="${t.id}"><strong>${t.name}</strong> ${t.square ? `[${t.square}]` : ''} - ${price}元 (余票: ${t.remainder})</div>`;
++                    if (!/^\d+$/.test(String(t.id))) return;
++                    const item = document.createElement('div');
++                    item.className = 'ticket-item';
++                    item.dataset.ticketId = String(t.id);
++                    item.dataset.start = String(t.sell_start_time || '');
++                    item.dataset.event = eventId;
++                    item.dataset.env = envFile;
++                    item.dataset.price = String(t.price);
++                    item.textContent = [t.name, t.square, (t.price / 100).toFixed(2)+' 元', '余票 '+(t.remainder ?? '未知')].join('  ');
++                    item.onclick = () => selectSnipeTicket(mode,t.id,t.name);
++                    container.appendChild(item);
+                 });
+-                container.innerHTML = html;
+-            } else container.innerHTML = `<div class="alert alert-error">${result.error}</div>`;
++            } else container.textContent = '查询暂不可用，请检查登录状态或稍后重试。';
+         }
+ 
+         function selectSnipeTicket(mode, id, name) {
+@@ -1445,6 +1489,7 @@
+         }
+ 
+         async function createPresaleProcess() {
++            const eventId = document.getElementById('presale-event-id').value.trim();
+             const name = document.getElementById('presale-name').value.trim() || '预售抢票';
+             const envFile = document.getElementById('presale-env-select').value;
+             const ticketId = document.getElementById('presale-ticket-id').value;
+@@ -1465,12 +1510,23 @@
+ 
+             // 合并云湖配置（巨量代理配置改为全局配置，从后端自动获取）
+             const yhchatConfig = getYHChatConfig();
+-            const processConfig = { env_file: envFile, ticket_id: ticketId, purchaser_ids: purchaserIds, count, delay, burst_delay: burstDelay, time_offset: timeOffset / 1000, debug_mode: debugMode, presale_mode: orderMode, aggressive_mode: aggressiveMode, aggressive_delay: aggressiveDelay, aggressive_count: aggressiveCount, ...yhchatConfig };
++            const selected = document.querySelector('#presale-ticket-list .ticket-item.selected');
++            if (!selected || selected.dataset.event !== eventId || selected.dataset.env !== envFile ||
++                selected.dataset.ticketId !== ticketId || !/^\d{1,10}$/.test(eventId)) {
++                alert('活动或环境已变化，请重新查询并选择票种'); return;
++            }
++            const start = Number(selected.dataset.start);
++            if (!Number.isSafeInteger(start) || start <= Date.now() || start >= 1e13) {
++                alert('未取得有效的未来开售时间，已停止。请核对当前轮次。'); return;
++            }
++            if (!confirm('即将启动真实预售任务，可能生成订单。请核对活动 '+eventId+'、'+selected.textContent+'、'+count+' 张，开售时间（北京）'+new Date(start).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai'})+'。是否继续？')) return;
++            const processConfig = { env_file: envFile, event_id: eventId, sell_start_time_ms: start, ticket_id: ticketId, purchaser_ids: purchaserIds, count, delay, burst_delay: burstDelay, time_offset: timeOffset / 1000, debug_mode: debugMode, presale_mode: orderMode, aggressive_mode: aggressiveMode, aggressive_delay: aggressiveDelay, aggressive_count: aggressiveCount, ...yhchatConfig };
+ 
+             const result = await apiRequest('/api/process/create', { method: 'POST', body: JSON.stringify({ name, mode: 'presale', config: processConfig }) });
+             if (result.success) {
+                 const processId = result.data.process_id;
+-                await apiRequest('/api/process/start', { method: 'POST', body: JSON.stringify({ process_id: processId }) });
++                const started = await apiRequest('/api/process/start', { method: 'POST', body: JSON.stringify({ process_id: processId }) });
++                if (!started.success) { alert('任务未启动，请检查进程管理'); return; }
+                 alert('预售进程已创建并启动');
+                 loadProcessList();
+             } else alert(result.error);
+diff --git a/repos/RanaRun/webui/workers/presale_worker.py b/repos/RanaRun/webui/workers/presale_worker.py
+index 0e642b3..ff3869e 100644
+--- a/repos/RanaRun/webui/workers/presale_worker.py
++++ b/repos/RanaRun/webui/workers/presale_worker.py
+@@ -222,6 +222,13 @@ def presale_worker(config: dict, process_id: str):
+         event_id = config.get("event_id")
+         ticket_info = get_ticket_info(session, event_id, log) if event_id else None
+         sell_start_time_ms = config.get("sell_start_time_ms")
++        if str(event_id) == "7454" and sell_start_time_ms is not None:
++            rows = (ticket_info or {}).get("ticketTypeList", [])
++            hits = [t for t in rows if str(t.get('id')) == str(ticket_id)]
++            if (len(hits) != 1 or str(hits[0].get("sellStartTime")) != str(sell_start_time_ms)
++                    or sale_timestamp_seconds(sell_start_time_ms) <= time.time()):
++                log("CP33 票种或时间已变化、无法确认或已过期，请重新查询")
++                return
+         if ticket_info:
+             if "ticketTypeList" in ticket_info and isinstance(ticket_info["ticketTypeList"], list):
+                 matched = next((t for t in ticket_info["ticketTypeList"] if str(t.get("id")) == str(ticket_id)), None)

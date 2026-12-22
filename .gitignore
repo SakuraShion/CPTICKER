@@ -1,0 +1,24 @@
+# Generated projects, local builds and private runtime data
+/CP33-CPP-Helper/
+/Windows/
+/dist/
+/build/
+__pycache__/
+*.py[cod]
+.venv*/
+node_modules/
+.env*
+*.json
+*.log
+*.har
+*.pem
+*.key
+*.exe
+*.zip
+*.bak
+*.tmp
+logs/
+cache/
+accounts/
+cookies*
+environment_*

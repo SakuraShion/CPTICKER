@@ -15,6 +15,7 @@ if not (BASE/"CP33-CPP-Helper").exists():
     BASE=BASE.parent
 sys.path.insert(0,str(BASE/"CP33-CPP-Helper"/"repos"/"RanaRun"))
 from webui.app import create_app
+from cpp_web import catalog
 
 BASE_URL=inventory.ORIGIN
 ENV="environment_offline.json"
@@ -40,6 +41,38 @@ class LocalBridge(unittest.TestCase):
         self.assertEqual(r.status_code,200)
         self.assertIn('event_id: eventId, sell_start_time_ms: start',r.text)
         self.assertIn("p.get('cp33')",r.text)
+        for mode in ("order", "presale", "resale"):
+            self.assertIn(f'<select class="form-control" id="{mode}-event-id"', r.text)
+        with self.client.get('/cp-events/event-picker.js', base_url=BASE_URL) as js:
+            self.assertEqual(js.status_code, 200)
+            self.assertIn("eventPicker", js.text)
+
+    @patch.object(catalog, "_cache", {})
+    @patch.object(catalog, "_blocked_until", 0)
+    @patch.object(catalog, "HTTPSConnection")
+    def test_public_catalog(self, connect):
+        path = "/api/ticket/events"
+        for page in ("0", "-1", "501", "x", "1.5"):
+            self.assertEqual(self.client.get(path+"?page="+page, base_url=BASE_URL).status_code, 400)
+        connect.assert_not_called()
+        conn = connect.return_value
+        response = conn.getresponse.return_value
+        response.status = 200
+        response.read.return_value = json.dumps({"isSuccess":True, "result":{"total":1,
+            "list":[{"id":7454, "cityName":"上海", "name":"COMICUP 33",
+                     "enterTime":1798020000000, "private":"discard"}]}}).encode()
+        data = self.get(path)["data"]
+        self.assertEqual(data["events"], [{"id":"7454", "name":"COMICUP 33",
+                          "date":"2026-12-23", "city":"上海", "ended":False}])
+        self.assertEqual(self.get(path, page=1)["data"], data)
+        conn.request.assert_called_once()
+        self.assertEqual(conn.request.call_args.args[0], "GET")
+        response.read.return_value = b'{}'
+        self.assertEqual(self.client.get(path+"?page=2", base_url=BASE_URL).status_code, 502)
+        response.status = 429
+        for page in ("2", "3"):
+            self.assertEqual(self.client.get(path+"?page="+page, base_url=BASE_URL).status_code, 429)
+        self.assertEqual(conn.request.call_count, 3)
 
     def test_denied(self):
         for host,origin in [(BASE_URL,"https://other.invalid"),("http://other.invalid","http://other.invalid")]:
